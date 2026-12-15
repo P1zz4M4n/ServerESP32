@@ -26,7 +26,7 @@ ENV NODE_ENV=production \
     DB_PATH=/data/dipendenti.db
 
 COPY --from=build /app/node_modules ./node_modules
-COPY package*.json server.js ./
+COPY package*.json server.js telegram-bot.js telegram-admin.js ./
 
 RUN mkdir -p /data \
     && chown node:node /data

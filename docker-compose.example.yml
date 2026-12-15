@@ -11,6 +11,8 @@ services:
       PORT: "3000"
       DB_PATH: /data/dipendenti.db
       NAS_BASE_PATH: "${NAS_BASE_PATH:-/NAS/Cartella dipendenti/tabella presenze/Lettura NFC}"
+      # Optional: empty = Telegram bot off. Requires a writable database.
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
 
     volumes:
       # Database host montato in sola lettura.

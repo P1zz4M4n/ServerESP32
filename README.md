@@ -39,7 +39,9 @@ Daily hours are recomputed from the raw punches on every request:
 | 4 | `(2nd − 1st) + (4th − 3rd)` |
  
 - Overtime is the worked time beyond eight hours per day.
-- The `TOTALI MENSILI` ("Monthly totals") row sums the worked hours and overtime of **all rows** of the month and is rebuilt on every punch.
+- **Monthly minimum.** Each employee must reach 8 hours for every day from Monday to Friday of the month, Italian national holidays and Easter Monday excluded (for example 176 h in September 2026, 168 h in December 2026). Overtime is first used to fill the hours missing to the minimum; only what is left counts as overtime in the monthly totals. The local patron saint's day is not excluded: add it to `FESTIVITA` in `server.js` if needed.
+- The `TOTALI MENSILI` ("Monthly totals") row sums the worked hours of all employees and the overtime left after each employee's minimum. It stays in place: new days are inserted above it and only its values are updated.
+- The `Riepilogo` ("Summary") sheet has one row per employee: worked hours, ordinary hours, overtime done, overtime used for the minimum, overtime left and hours still missing to the minimum.
 - Hours are stored as `HH:MM:SS` text; totals can exceed 24 hours (for example `164:30:00`).
 ### Excel files
  
@@ -49,16 +51,16 @@ Files are created in the configured folder with this structure:
 <NAS_BASE_PATH>/<year>/Presenze_<Month>_<year>.xlsx
 ```
  
-Example: `2026/Presenze_Settembre_2026.xlsx` (month names are in Italian). The sheet is called `Presenze` and contains: Dipendente (employee), UID Tessera (card UID), Data (date, `DD/MM/YYYY`), the four punches, Totale Ore Lavorate (worked hours) and Ore Straordinario (overtime).
+Example: `2026/Presenze_Settembre_2026.xlsx` (month names are in Italian). The `Riepilogo` sheet is described above. The sheet `Presenze` contains: Dipendente (employee), UID Tessera (card UID), Data (date, `DD/MM/YYYY`), the four punches, Totale Ore Lavorate (worked hours) and Ore Straordinario (overtime).
  
 **Safe saving.** The file is never overwritten in place. The server writes a temporary file in the same folder (`<file>.xlsx.<pid>.tmp`) and then renames it over the real one, so a crash, a container restart or a NAS disconnection in the middle of a write cannot leave a truncated workbook. After a hard crash a leftover `.tmp` file may remain; it is safe to delete. If the workbook is open in Excel on another computer, the replacement may be refused by the NAS: the request then fails with `500` and the punch is not saved. Open a **copy** of the file when you need to consult it.
  
 ## Technologies
  
-- Node.js 18 or later
+- Node.js 18.17 or later (the Docker image uses Node.js 22)
 - Express 5
 - better-sqlite3
-- ExcelJS
+- ExcelJS 4 (version 3 loses rows when the totals row is moved)
 - fs-extra
 - Docker Compose for containerized deployment
 ## Configuration
@@ -73,6 +75,7 @@ The server is configured with environment variables.
 | `TZ` | no | `Europe/Rome` | Time zone used for dates and times of the punches. |
 | `API_KEY` | no | *(empty)* | If set, every `/api/*` route requires the header `x-api-key: <API_KEY>`. See [Security and data](#security-and-data). |
 | `MIN_INTERVALLO_TIMBRATURE_SEC` | no | `60` | Minimum seconds between two punches of the same employee. `0` disables the check. |
+| `TELEGRAM_BOT_TOKEN` | no | *(empty)* | Token of the Telegram bot. Empty: bot off. See [Telegram bot](#telegram-bot). |
  
 ### Database schema
  
@@ -237,6 +240,45 @@ docker compose ps
  
 The pull updates the code and the public template, but does not recreate the container by itself. The ignored local Compose file and `.env` are not overwritten. Check `git status` before updating, and keep a copy of the database before any operation that touches it.
  
+## Telegram bot
+ 
+Employees can also punch by writing to a Telegram bot, for example when they forget the card. The bot is off unless `TELEGRAM_BOT_TOKEN` is set; the NFC readers work the same way with or without it.
+ 
+### Setup
+ 
+1. Create a bot with @BotFather on Telegram and copy its token.
+2. Put the token in `.env` (`TELEGRAM_BOT_TOKEN=...`). Never commit it. If it leaks, revoke it with @BotFather.
+3. The database must be **writable**: at startup the bot creates two tables (`telegram_utenti`, `telegram_codici`). With the read-only mount of the template the server refuses to start. See [Important note: read-only database](#important-note-read-only-database).
+4. Restart: `docker compose up -d --build`. The log shows `✓ Telegram bot enabled`.
+The server receives the messages with long polling: it contacts Telegram, so no public address or open port is needed, but the container must reach `api.telegram.org` on port 443. Only **one** container may use the same token.
+ 
+### Linking employees
+ 
+Only linked Telegram accounts can punch. For each employee, already registered with their card UID:
+ 
+```bash
+docker compose exec server node telegram-admin.js codice <UID>
+```
+ 
+The command prints a code valid for 24 hours and usable once. The employee sends it to the bot: `/collega <CODE>`. Other commands: `lista` (linked accounts) and `rimuovi <UID>` (unlink). A new code for the same employee replaces their old account, for example after a phone change. Linking is a command and not an API route on purpose: without `API_KEY` anyone on the network could link their own account to another employee.
+ 
+### Use
+ 
+The bot shows the buttons Entrata (clock in), Pausa (break), Rientro (back from break), Uscita (clock out) and Stato (today's punches). The same words can be written by hand; `inizio` and `fine` follow the state of the day. The punch time is the moment Telegram received the message, so messages sent while the server is down keep their time.
+ 
+Messages are checked against the sequence of the day: for example an exit without an entry, or a second break, is refused with an explanation and nothing is written. Cards and messages can be mixed on the same day.
+ 
+If the NAS is unreachable, the employee is told that the message is waiting and the server retries by itself, keeping the order. After 23 hours it gives up and tells the employee to contact the manager, because Telegram deletes unread messages after 24 hours. Messages sent while the server is off for more than 24 hours are lost.
+ 
+## Tests
+ 
+```bash
+npm install
+npm test
+```
+ 
+The tests start the real server on temporary folders, with a fake clock and a fake Telegram server: nothing real is contacted or changed.
+ 
 ## API
  
 All `/api/*` routes require the `x-api-key` header when `API_KEY` is set. `/health` is always public.
@@ -352,13 +394,17 @@ You can also open the Excel file of the day: if the punch column is filled, the 
 - The write queue works inside a single Node.js process: do not run more than one container on the same Excel files.
 - The server answers only after the Excel file has been written, so a slow or hanging NAS delays the answer to the reader and every request queued behind it.
 - A day is identified by calendar date: a shift crossing midnight is split in two rows.
-- The `TOTALI MENSILI` row adds up the hours of all employees together, not per employee.
+- The monthly minimum is the same for every employee: part-time employees, employees hired during the month, holidays and sick days are not taken into account, so they consume overtime.
+- Telegram: one break per day; a message that cannot be saved (for example a damaged workbook) holds back the following ones for up to 23 hours.
 - Unknown cards are saved as `Sconosciuto (<uid>)`; registering the card later does not rename the rows already written.
 ## Essential structure
  
 ```text
 ServerESP32/
 ├── server.js
+├── telegram-bot.js
+├── telegram-admin.js
+├── test/
 ├── package.json
 ├── package-lock.json
 ├── Dockerfile
