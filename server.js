@@ -6,6 +6,7 @@ const fs = require('fs-extra');
 const path = require('path');
 const ExcelJS = require('exceljs');
 const Database = require('better-sqlite3');
+const { creaArchivio, creaBot } = require('./telegram-bot');
 
 const app = express();
 
@@ -40,24 +41,50 @@ const TIMEZONE = process.env.TZ || 'Europe/Rome';
 
 const SOGLIA_8_ORE = 8 * 3600;
 
-// Minimum monthly hours for EACH employee. Overtime is first used to reach
-// this threshold; only the remainder counts as overtime in the monthly totals.
-// Set ORE_MINIME_MENSILI=0 to disable the compensation.
-// An invalid value stops the server: silently falling back to a default
-// would produce wrong overtime figures.
-const MINIMO_MENSILE_SEC = (() => {
-    const grezzo = (process.env.ORE_MINIME_MENSILI || '').trim() || '160';
-    const ore = Number(grezzo);
+// Italian national holidays (MM-DD); 4 October is one again from 2026.
+// shortcut: the local patron saint's day is not included; add it here if needed.
+const FESTIVITA = [
+    '01-01', '01-06', '04-25', '05-01', '06-02', '08-15',
+    '10-04', '11-01', '12-08', '12-25', '12-26'
+];
 
-    if (!Number.isFinite(ore) || ore < 0) {
-        throw new Error(
-            'ERRORE CONFIGURAZIONE: ORE_MINIME_MENSILI deve essere un numero ' +
-            `maggiore o uguale a 0 (es. 160 oppure 162.5): ${grezzo}`
-        );
+// Easter Monday (MM-DD): the day after Easter, computed with the
+// Meeus/Jones/Butcher algorithm.
+function pasquetta(anno) {
+    const a = anno % 19;
+    const b = Math.floor(anno / 100);
+    const c = anno % 100;
+    const h = (19 * a + b - Math.floor(b / 4) -
+        Math.floor((b - Math.floor((b + 8) / 25) + 1) / 3) + 15) % 30;
+    const l = (32 + 2 * (b % 4) + 2 * Math.floor(c / 4) - h - (c % 4)) % 7;
+    const m = Math.floor((a + 11 * h + 22 * l) / 451);
+    const n = h + l - 7 * m + 114;
+
+    return new Date(Date.UTC(anno, Math.floor(n / 31) - 1, (n % 31) + 2))
+        .toISOString().slice(5, 10);
+}
+
+// Minimum hours of a month for EACH employee: 8 hours for every day from
+// Monday to Friday, national holidays excluded. Overtime is first used to
+// reach it; only the remainder counts as overtime in the monthly totals.
+function minimoMensileSec(anno, mese) {
+    const festivita = [...FESTIVITA, pasquetta(anno)];
+    let giorni = 0;
+
+    for (
+        const data = new Date(Date.UTC(anno, mese - 1, 1));
+        data.getUTCMonth() === mese - 1;
+        data.setUTCDate(data.getUTCDate() + 1)
+    ) {
+        const feriale = data.getUTCDay() >= 1 && data.getUTCDay() <= 5;
+
+        if (feriale && !festivita.includes(data.toISOString().slice(5, 10))) {
+            giorni++;
+        }
     }
 
-    return Math.round(ore * 3600);
-})();
+    return giorni * SOGLIA_8_ORE;
+}
 
 // Minimum interval (in seconds) between two clock-ins by the same employee on
 // the same day. Prevents a card held near the reader from generating multiple
@@ -76,6 +103,10 @@ const MIN_INTERVALLO_TIMBRATURE_SEC = (() => {
 
 // Optional API key. If set, all /api/* routes require the "x-api-key" header.
 const API_KEY = process.env.API_KEY || null;
+
+// Optional Telegram bot. Without a token it stays off.
+const TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+const TELEGRAM_API_URL = process.env.TELEGRAM_API_URL || 'https://api.telegram.org';
 
 const MESI = [
     'Gennaio', 'Febbraio', 'Marzo', 'Aprile', 'Maggio', 'Giugno',
@@ -271,10 +302,10 @@ const FORMATTATORE_DATA_ORA = new Intl.DateTimeFormat('it-IT', {
 
 // dataKey (YYYY-MM-DD) is the identifier used to compare days;
 // data (DD/MM/YYYY) is only the format displayed in Excel.
-function getDataOraItalia() {
+function getDataOraItalia(istante = new Date()) {
     const v = {};
 
-    for (const part of FORMATTATORE_DATA_ORA.formatToParts(new Date())) {
+    for (const part of FORMATTATORE_DATA_ORA.formatToParts(istante)) {
         v[part.type] = part.value;
     }
 
@@ -505,9 +536,9 @@ function individuaRigaTotali(worksheet) {
     return rigaTotali;
 }
 
-// Returns the number of the employee's row for the given day, or 0.
+// Returns the employee's row for the given day, if any.
 function trovaRigaGiorno(worksheet, uid, dataKey) {
-    let trovata = 0;
+    let trovata;
 
     worksheet.eachRow((row, n) => {
         if (
@@ -515,7 +546,7 @@ function trovaRigaGiorno(worksheet, uid, dataKey) {
             normalizzaUid(String(row.getCell(COL.UID).value || '')) === uid &&
             normalizzaDataExcel(row.getCell(COL.DATA).value) === dataKey
         ) {
-            trovata = n;
+            trovata = row;
         }
     });
 
@@ -546,9 +577,9 @@ function calcolaOreLavorate(p1, p2, p3, p4) {
 // Example with a 160h minimum:
 // 150h ordinary + 15h overtime -> 10h used to reach 160h, 5h of overtime left
 // 150h ordinary +  5h overtime -> all used (155h), 0h of overtime left
-function calcolaStraordinariResidui(lavoratoSec, straordinariSec) {
+function calcolaStraordinariResidui(lavoratoSec, straordinariSec, minimoSec) {
     const ordinarieSec = lavoratoSec - straordinariSec;
-    const mancantiSec = Math.max(0, MINIMO_MENSILE_SEC - ordinarieSec);
+    const mancantiSec = Math.max(0, minimoSec - ordinarieSec);
 
     return Math.max(0, straordinariSec - mancantiSec);
 }
@@ -565,7 +596,7 @@ function chiaveDipendente(row) {
 //
 // Existing rows are updated in place; a row is added for a new employee and
 // deleted only if the employee no longer appears in the "Presenze" sheet.
-function aggiornaRiepilogo(workbook, perDipendente) {
+function aggiornaRiepilogo(workbook, perDipendente, minimoSec) {
     let worksheet = workbook.getWorksheet('Riepilogo');
 
     if (!worksheet) {
@@ -601,7 +632,7 @@ function aggiornaRiepilogo(workbook, perDipendente) {
 
     for (const [chiave, d] of perDipendente) {
         const row = righe.get(chiave) || worksheet.addRow([]);
-        const residui = calcolaStraordinariResidui(d.lavorato, d.straordinari);
+        const residui = calcolaStraordinariResidui(d.lavorato, d.straordinari, minimoSec);
 
         [
             d.nome,
@@ -611,7 +642,7 @@ function aggiornaRiepilogo(workbook, perDipendente) {
             secondsToTime(d.straordinari),
             secondsToTime(d.straordinari - residui),
             secondsToTime(residui),
-            secondsToTime(MINIMO_MENSILE_SEC - d.lavorato)
+            secondsToTime(minimoSec - d.lavorato)
         ].forEach((valore, i) => {
             row.getCell(i + 1).value = valore;
         });
@@ -625,7 +656,7 @@ function aggiornaRiepilogo(workbook, perDipendente) {
 // Recalculates each day from the raw clock-ins, then writes the totals into
 // the existing MONTHLY TOTALS row (created only if the sheet has none).
 // Returns the hours of each employee.
-function aggiornaTotali(worksheet, rigaTotali) {
+function aggiornaTotali(worksheet, rigaTotali, minimoSec) {
     // The minimum applies to each employee: compensating on the sum of all
     // employees would let one person's overtime cover another's missing hours.
     const perDipendente = new Map();
@@ -665,7 +696,7 @@ function aggiornaTotali(worksheet, rigaTotali) {
 
     for (const { lavorato, straordinari } of perDipendente.values()) {
         totaleLavorato += lavorato;
-        totaleStraordinari += calcolaStraordinariResidui(lavorato, straordinari);
+        totaleStraordinari += calcolaStraordinariResidui(lavorato, straordinari, minimoSec);
     }
 
     let row;
@@ -689,21 +720,69 @@ function aggiornaTotali(worksheet, rigaTotali) {
     return perDipendente;
 }
 
-// ATTENDANCE MANAGEMENT
-//
-// "adesso" is fixed when the request ARRIVES, not when the lock queue releases
-// it: with a slow NAS, pending clock-ins would otherwise get a later time.
-function gestisciPresenze(uid, nomeDipendente, adesso) {
+// Clock-ins and total of a day's row (undefined if the employee has none).
+function leggiRiga(row) {
+    if (!row) {
+        return { timbrature: [], totale: '00:00:00' };
+    }
+
+    const valori = COLONNE_TIMBRATURE.map(colonna => row.getCell(colonna).value);
+
+    return {
+        timbrature: valori
+            .filter(Boolean)
+            .map(valore => secondsToTime(timeToSeconds(valore))),
+        totale: secondsToTime(calcolaOreLavorate(...valori))
+    };
+}
+
+function percorsoFileMese(adesso) {
+    return path.join(
+        NAS_BASE_PATH,
+        adesso.anno,
+        `Presenze_${MESI[adesso.mese - 1]}_${adesso.anno}.xlsx`
+    );
+}
+
+// Read-only: never creates or changes the file.
+function leggiGiornata(uid, adesso) {
     return conLockExcel(async () => {
         await fs.access(NAS_BASE_PATH);
 
-        const cartellaAnno = path.join(NAS_BASE_PATH, adesso.anno);
-        await fs.ensureDir(cartellaAnno);
+        const file = percorsoFileMese(adesso);
 
-        const file = path.join(
-            cartellaAnno,
-            `Presenze_${MESI[adesso.mese - 1]}_${adesso.anno}.xlsx`
-        );
+        if (!await fs.pathExists(file)) {
+            return leggiRiga();
+        }
+
+        const worksheet = await apriWorksheet(new ExcelJS.Workbook(), file);
+
+        return leggiRiga(trovaRigaGiorno(worksheet, uid, adesso.dataKey));
+    });
+}
+
+// Actions accepted after 0, 1, 2 and 3 clock-ins. A second break is refused:
+// the sheet has no column for it, and it would be saved as the final exit.
+const AZIONI_AMMESSE = [
+    ['entrata', 'inizio'],
+    ['pausa', 'uscita', 'fine'],
+    ['rientro', 'inizio'],
+    ['uscita', 'fine']
+];
+
+// ATTENDANCE MANAGEMENT
+//
+// "azione" is the meaning of a Telegram message and must match the next
+// expected clock-in. NFC cards have none: they fill the first free column.
+//
+// "adesso" is fixed when the request ARRIVES, not when the lock queue releases
+// it: with a slow NAS, pending clock-ins would otherwise get a later time.
+function gestisciPresenze(uid, nomeDipendente, adesso, azione = null) {
+    return conLockExcel(async () => {
+        await fs.access(NAS_BASE_PATH);
+
+        const file = percorsoFileMese(adesso);
+        await fs.ensureDir(path.dirname(file));
 
         console.log(`Date: ${adesso.data}`);
         console.log(`File: ${file}`);
@@ -712,10 +791,21 @@ function gestisciPresenze(uid, nomeDipendente, adesso) {
         const worksheet = await apriWorksheet(workbook, file);
 
         let rigaTotali = individuaRigaTotali(worksheet);
-        const rigaGiorno = trovaRigaGiorno(worksheet, uid, adesso.dataKey);
-        let row;
+        let row = trovaRigaGiorno(worksheet, uid, adesso.dataKey);
+        const giornata = leggiRiga(row);
 
-        if (!rigaGiorno) {
+        // Used for every outcome that changes and saves nothing.
+        const nonRegistrata = stato => ({ stato, ...giornata });
+
+        const azioneAmmessa =
+            !azione ||
+            AZIONI_AMMESSE[giornata.timbrature.length]?.includes(azione);
+
+        if (!row) {
+            if (!azioneAmmessa) {
+                return nonRegistrata('sequenza_errata');
+            }
+
             // NEW DAY: the row goes above the totals, which shift down by one.
             const valori = [
                 nomeDipendente, uid, adesso.data, adesso.ora, '', '', ''
@@ -731,8 +821,6 @@ function gestisciPresenze(uid, nomeDipendente, adesso) {
             console.log(`New row created: ${row.number}`);
         } else {
             // EXISTING DAY
-            row = worksheet.getRow(rigaGiorno);
-
             const ultimaTimbraturaSec = Math.max(
                 ...COLONNE_TIMBRATURE.map(
                     colonna => timeToSeconds(row.getCell(colonna).value)
@@ -740,30 +828,45 @@ function gestisciPresenze(uid, nomeDipendente, adesso) {
             );
             const differenzaSec = timeToSeconds(adesso.ora) - ultimaTimbraturaSec;
 
-            // Too close to the previous scan: nothing is changed or saved.
-            if (
-                differenzaSec >= 0 &&
-                differenzaSec < MIN_INTERVALLO_TIMBRATURE_SEC
-            ) {
+            // Too close to the previous scan. The difference can be slightly
+            // negative: Telegram's clock and this server's are not identical.
+            if (Math.abs(differenzaSec) < MIN_INTERVALLO_TIMBRATURE_SEC) {
                 console.warn(
                     `Timbratura ravvicinata ignorata per ${nomeDipendente} ` +
                     `(${uid}): ${differenzaSec}s dall'ultimo passaggio`
                 );
 
-                return { stato: 'duplicate_ignored', file };
+                return nonRegistrata('duplicate_ignored');
             }
 
-            const colonnaLibera = [COL.P2, COL.P3, COL.P4].find(
+            // A message delivered late, after a more recent clock-in.
+            if (azione && differenzaSec < 0) {
+                return nonRegistrata('fuori_ordine');
+            }
+
+            const colonnaLibera = COLONNE_TIMBRATURE.find(
                 colonna => !row.getCell(colonna).value
             );
 
-            // Limit reached: nothing is changed or saved.
             if (!colonnaLibera) {
                 console.warn(
                     `Limite di 4 timbrature raggiunto per ${nomeDipendente} (${uid})`
                 );
 
-                return { stato: 'limit_reached', file };
+                return nonRegistrata('limit_reached');
+            }
+
+            // Row edited by hand, with a gap between the clock-ins: the meaning
+            // of the message cannot be matched to a column.
+            if (
+                azione &&
+                colonnaLibera - COL.P1 !== giornata.timbrature.length
+            ) {
+                return nonRegistrata('riga_irregolare');
+            }
+
+            if (!azioneAmmessa) {
+                return nonRegistrata('sequenza_errata');
             }
 
             row.getCell(colonnaLibera).value = adesso.ora;
@@ -775,7 +878,13 @@ function gestisciPresenze(uid, nomeDipendente, adesso) {
 
         row.alignment = ALLINEAMENTO_CENTRATO;
 
-        aggiornaRiepilogo(workbook, aggiornaTotali(worksheet, rigaTotali));
+        const minimoSec = minimoMensileSec(Number(adesso.anno), adesso.mese);
+
+        aggiornaRiepilogo(
+            workbook,
+            aggiornaTotali(worksheet, rigaTotali, minimoSec),
+            minimoSec
+        );
 
         console.log(
             `Total: ${row.getCell(COL.TOTALE).value} - ` +
@@ -784,7 +893,7 @@ function gestisciPresenze(uid, nomeDipendente, adesso) {
 
         await salvaWorkbook(workbook, file);
 
-        return { stato: 'success', file };
+        return { stato: 'success', ...leggiRiga(row) };
     });
 }
 
@@ -811,9 +920,9 @@ app.post('/api/nfc', async (req, res, next) => {
         console.log('=================================');
         console.log(`[${adesso.ora}] CLOCK-IN RECEIVED: ${dipendente} (${uid})`);
 
-        const { stato, file } = await gestisciPresenze(uid, dipendente, adesso);
+        const { stato } = await gestisciPresenze(uid, dipendente, adesso);
 
-        console.log(`ESP32 response: ${stato} - ${file}`);
+        console.log(`ESP32 response: ${stato}`);
 
         // "message" is undefined, and therefore omitted, on success.
         return res.status(200).json({
@@ -930,6 +1039,18 @@ app.use((error, req, res, next) => {
     });
 });
 
+// TELEGRAM BOT
+const bot = TELEGRAM_BOT_TOKEN
+    ? creaBot({
+        token: TELEGRAM_BOT_TOKEN,
+        apiUrl: TELEGRAM_API_URL,
+        archivio: creaArchivio(db),
+        getDataOra: getDataOraItalia,
+        registraTimbratura: gestisciPresenze,
+        leggiGiornata
+    })
+    : null;
+
 // GRACEFUL SHUTDOWN
 //
 // Docker sends SIGTERM when stopping the container. Stop accepting requests,
@@ -957,6 +1078,8 @@ async function arrestoGraduale(segnale) {
         server.closeIdleConnections?.();
         await chiuso;
     }
+
+    await bot?.ferma();
 
     // Never rejects: errors are already handled by the requests.
     await excelQueue;
@@ -989,9 +1112,6 @@ async function avviaServer() {
         console.log(
             `Minimum interval between clock-ins: ${MIN_INTERVALLO_TIMBRATURE_SEC}s`
         );
-        console.log(
-            `Minimum monthly hours per employee: ${secondsToTime(MINIMO_MENSILE_SEC)}`
-        );
 
         if (API_KEY) {
             console.log('✓ API authentication enabled (x-api-key)');
@@ -1001,8 +1121,19 @@ async function avviaServer() {
 
         console.log('==============================================');
 
-        server = app.listen(PORT, '0.0.0.0', () => {
+        server = app.listen(PORT, '0.0.0.0', error => {
+            // Express 5 reports errors (e.g. port in use) here; Express 4 throws.
+            if (error) {
+                console.error('SERVER NON AVVIATO:', error.message);
+                process.exit(1);
+            }
+
             console.log(`Server started on port ${PORT}`);
+
+            if (bot) {
+                bot.avvia();
+                console.log('✓ Telegram bot enabled');
+            }
         });
     } catch (error) {
         console.error('==============================================');
