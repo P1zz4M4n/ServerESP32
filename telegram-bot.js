@@ -85,6 +85,7 @@ function creaArchivio(db) {
     });
 
     return {
+        dipendente: uid => stmt.dipendente.get(uid),
         utente: telegramId => stmt.utente.get(telegramId),
         lista: () => stmt.lista.all(),
         collega,
@@ -154,6 +155,114 @@ function estraiCodice(testo) {
     return match ? match[1].toUpperCase() : null;
 }
 
+// ADMIN COMMANDS
+//
+// "/modifica AA 01/09/2026 2 12:30" -> { comando, uid, giorno, n, ora }
+// A wrong command returns { errore }; any other text returns null.
+const USO_ADMIN =
+    'Comandi amministratore (N = numero della timbratura, da 1 a 4):\n' +
+    '/vedi UID GG/MM/AAAA\n' +
+    '/aggiungi UID GG/MM/AAAA HH:MM\n' +
+    '/modifica UID GG/MM/AAAA N HH:MM\n' +
+    '/rimuovi UID GG/MM/AAAA N';
+
+const COMANDI_ADMIN = {
+    vedi: ['uid', 'giorno'],
+    aggiungi: ['uid', 'giorno', 'ora'],
+    modifica: ['uid', 'giorno', 'n', 'ora'],
+    rimuovi: ['uid', 'giorno', 'n']
+};
+
+const LETTORI = {
+    uid: testo => testo.toUpperCase(),
+
+    // Same shape as getDataOra(), so the day's monthly file can be found.
+    giorno(testo) {
+        const m = testo.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+        const data = m && new Date(Date.UTC(m[3], m[2] - 1, m[1]));
+
+        // Rejects 31/02 and the like, which Date would move to March.
+        if (!data || data.toISOString().slice(0, 10) !==
+            `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`) {
+            return null;
+        }
+
+        const [anno, mese, giorno] = data.toISOString().slice(0, 10).split('-');
+
+        return {
+            anno,
+            mese: Number(mese),
+            dataKey: `${anno}-${mese}-${giorno}`,
+            data: `${giorno}/${mese}/${anno}`
+        };
+    },
+
+    n: testo => /^[1-4]$/.test(testo) ? Number(testo) : null,
+
+    ora(testo) {
+        const m = testo.match(/^(\d{1,2})[:.](\d{2})(?::(\d{2}))?$/);
+
+        if (!m || m[1] > 23 || m[2] > 59 || (m[3] || 0) > 59) {
+            return null;
+        }
+
+        return [m[1], m[2], m[3] || '00'].map(x => x.padStart(2, '0')).join(':');
+    }
+};
+
+function interpretaComandoAdmin(testo) {
+    const [primo, ...argomenti] = testo.trim().split(/\s+/);
+    const comando = primo.toLowerCase().match(/^\/(\w+?)(?:@\w+)?$/)?.[1];
+    const campi = Object.hasOwn(COMANDI_ADMIN, comando) && COMANDI_ADMIN[comando];
+
+    if (!campi) {
+        return null;
+    }
+
+    if (argomenti.length !== campi.length) {
+        return { errore: `⚠️ Comando incompleto.\n${USO_ADMIN}` };
+    }
+
+    const esito = { comando };
+
+    for (const [i, campo] of campi.entries()) {
+        esito[campo] = LETTORI[campo](argomenti[i]);
+
+        if (esito[campo] === null) {
+            return { errore: `⚠️ Valore non valido: ${argomenti[i]}\n${USO_ADMIN}` };
+        }
+    }
+
+    return esito;
+}
+
+// Returns the new clock-ins, or the reason why the change is refused.
+function applicaCorrezione({ comando, n, ora }, timbrature) {
+    const nuove = [...timbrature];
+
+    if (comando === 'aggiungi') {
+        if (nuove.length === 4) {
+            return 'Ci sono già 4 timbrature: usa /modifica o /rimuovi.';
+        }
+
+        // HH:MM:SS strings sort like times.
+        nuove.push(ora);
+        nuove.sort();
+    } else if (n > nuove.length) {
+        return `La timbratura ${n} non esiste: in quel giorno ce ne sono ${nuove.length}.`;
+    } else if (comando === 'rimuovi') {
+        nuove.splice(n - 1, 1);
+    } else {
+        nuove[n - 1] = ora;
+    }
+
+    if (nuove.some((t, i) => i > 0 && t <= nuove[i - 1])) {
+        return 'Gli orari devono essere in ordine crescente e diversi tra loro.';
+    }
+
+    return nuove;
+}
+
 // REPLIES
 const TASTIERA = {
     keyboard: [
@@ -219,18 +328,31 @@ function testoStato(nome, adesso, { timbrature, totale }) {
     ].join('\n');
 }
 
+// Numbered, so the admin knows which N to use.
+function testoGiornata(nome, uid, data, { timbrature, totale }) {
+    return [
+        `${nome} (${uid}), ${data}`,
+        ...timbrature.map((ora, i) => `${i + 1}. ${NOMI_PASSAGGI[i]}: ${ora}`),
+        timbrature.length ? `Ore del giorno: ${totale}` : 'Nessuna timbratura.'
+    ].join('\n');
+}
+
 // BOT
 //
 // getDataOra(date)                      -> { data, ora, ... }
 // registraTimbratura(uid, nome, adesso, azione) -> { stato, timbrature, totale }
 // leggiGiornata(uid, adesso)            -> { timbrature, totale }
+// correggiGiornata(uid, nome, giorno, correggi) -> { errore?, timbrature, totale }
+// amministratori: Set of card UIDs allowed to use the admin commands
 function creaBot({
     token,
     apiUrl,
     archivio,
     getDataOra,
     registraTimbratura,
-    leggiGiornata
+    leggiGiornata,
+    correggiGiornata,
+    amministratori = new Set()
 }) {
     const arresto = new AbortController();
     let ciclo = Promise.resolve();
@@ -316,13 +438,21 @@ function creaBot({
             return rispondi(chatId, TESTO_NON_COLLEGATO);
         }
 
+        const admin = amministratori.has(utente.uid);
+        const comando = admin && interpretaComandoAdmin(messaggio.text);
+
+        if (comando) {
+            return gestisciComandoAdmin(chatId, utente, comando, messaggio.text);
+        }
+
         const azione = interpretaMessaggio(messaggio.text);
 
         if (!azione || azione === 'aiuto') {
             return rispondi(
                 chatId,
                 (azione ? '' : '⚠️ Messaggio non riconosciuto: nessuna timbratura registrata.\n') +
-                TESTO_AIUTO
+                TESTO_AIUTO +
+                (admin ? `\n\n${USO_ADMIN}` : '')
             );
         }
 
@@ -348,6 +478,44 @@ function creaBot({
         );
 
         return rispondi(chatId, testoEsito(esito, adesso));
+    }
+
+    async function gestisciComandoAdmin(chatId, admin, comando, testo) {
+        if (comando.errore) {
+            return rispondi(chatId, comando.errore);
+        }
+
+        const { uid, giorno } = comando;
+        const dipendente = archivio.dipendente(uid);
+
+        if (!dipendente) {
+            return rispondi(chatId, `⚠️ Nessun dipendente con UID ${uid}.`);
+        }
+
+        if (comando.comando === 'vedi') {
+            const giornata = await leggiGiornata(uid, giorno);
+            return rispondi(chatId, testoGiornata(dipendente.nome, uid, giorno.data, giornata));
+        }
+
+        const esito = await correggiGiornata(
+            uid,
+            dipendente.nome,
+            giorno,
+            timbrature => applicaCorrezione(comando, timbrature)
+        );
+        const giornata = testoGiornata(dipendente.nome, uid, giorno.data, esito);
+
+        if (esito.errore) {
+            return rispondi(chatId, `⚠️ Nessuna modifica: ${esito.errore}\n\n${giornata}`);
+        }
+
+        // Audit trail: who changed what.
+        console.log(
+            `Telegram ADMIN ${admin.nome} (${admin.uid}): "${testo}" -> ` +
+            `${dipendente.nome} ${giorno.data} [${esito.timbrature.join(', ')}]`
+        );
+
+        return rispondi(chatId, `✅ Modificato.\n\n${giornata}`);
     }
 
     // Groups, channels, other bots, edited messages and non-text messages
@@ -486,4 +654,11 @@ function creaBot({
     };
 }
 
-module.exports = { creaArchivio, creaBot, interpretaMessaggio, estraiCodice };
+module.exports = {
+    creaArchivio,
+    creaBot,
+    interpretaMessaggio,
+    estraiCodice,
+    interpretaComandoAdmin,
+    applicaCorrezione
+};

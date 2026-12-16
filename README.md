@@ -76,6 +76,7 @@ The server is configured with environment variables.
 | `API_KEY` | no | *(empty)* | If set, every `/api/*` route requires the header `x-api-key: <API_KEY>`. See [Security and data](#security-and-data). |
 | `MIN_INTERVALLO_TIMBRATURE_SEC` | no | `60` | Minimum seconds between two punches of the same employee. `0` disables the check. |
 | `TELEGRAM_BOT_TOKEN` | no | *(empty)* | Token of the Telegram bot. Empty: bot off. See [Telegram bot](#telegram-bot). |
+| `TELEGRAM_ADMIN_UID` | no | *(empty)* | Card UIDs, comma-separated, whose Telegram account can correct punches. See [Admin commands](#admin-commands). |
  
 ### Database schema
  
@@ -269,6 +270,19 @@ The bot shows the buttons Entrata (clock in), Pausa (break), Rientro (back from 
 Messages are checked against the sequence of the day: for example an exit without an entry, or a second break, is refused with an explanation and nothing is written. Cards and messages can be mixed on the same day.
  
 If the NAS is unreachable, the employee is told that the message is waiting and the server retries by itself, keeping the order. After 23 hours it gives up and tells the employee to contact the manager, because Telegram deletes unread messages after 24 hours. Messages sent while the server is off for more than 24 hours are lost.
+
+### Admin commands
+
+Employees whose card UID is listed in `TELEGRAM_ADMIN_UID` (for example `TELEGRAM_ADMIN_UID=04A1B2C3,04D5E6F7`) can view and correct any employee's punches from their linked Telegram account. The admin links their account with a code like everyone else, and keeps punching normally.
+
+| Command | Effect |
+|---------|--------|
+| `/vedi UID DD/MM/YYYY` | Shows the punches of that day, numbered, and the total |
+| `/aggiungi UID DD/MM/YYYY HH:MM` | Adds a forgotten punch, in time order (creates the row if the day has none) |
+| `/modifica UID DD/MM/YYYY N HH:MM` | Changes punch N (1-4) |
+| `/rimuovi UID DD/MM/YYYY N` | Deletes punch N; the later ones move up |
+
+The result must stay in ascending time order with at most 4 punches, otherwise nothing is changed. After every change the daily totals, the MONTHLY TOTALS row and the Riepilogo sheet are recalculated, and the log records who changed what (`Telegram ADMIN ...`). Being admin depends only on the server configuration: the employee's name or anything written in Telegram cannot grant it. Anyone who gets hold of an admin's phone can rewrite the attendance sheets, so keep the list short and use `telegram-admin.js rimuovi <UID>` when a phone is lost.
  
 ## Tests
  

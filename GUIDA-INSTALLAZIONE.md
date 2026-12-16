@@ -502,6 +502,54 @@ compaiono con gli stessi orari ricevuti nelle conferme.
 **Controllo:** subito dopo l'avvio arriva la conferma, con l'**ora in cui avevi
 inviato il messaggio**, non quella del riavvio.
 
+### 8.6 Comandi amministratore (facoltativo)
+
+Chi è indicato come amministratore può vedere e correggere da Telegram le
+timbrature di qualsiasi dipendente. L'amministratore si riconosce dall'**UID
+della sua tessera**, scritto nella configurazione del server: il nome non
+conta, e da Telegram nessuno può diventarlo.
+
+1. Nel `docker-compose.yml`, nella sezione `environment`, sotto la riga del
+   token aggiungi:
+
+   ```yaml
+         TELEGRAM_ADMIN_UID: "${TELEGRAM_ADMIN_UID:-}"
+   ```
+
+2. Nel `.env` scrivi l'UID dell'amministratore (più UID separati da virgola):
+
+   ```dotenv
+   TELEGRAM_ADMIN_UID=04A1B2C3
+   ```
+
+   L'UID deve esistere nella tabella `dipendenti` e il suo account Telegram va
+   collegato come per gli altri (fase 8.3).
+
+3. Ricrea il container: `docker compose up -d --force-recreate`.
+
+**Controllo:** nel log compare `✓ Telegram bot enabled (admin: 04A1B2C3)`, e
+scrivendo `aiuto` al bot l'amministratore vede anche l'elenco dei comandi.
+
+| Comando | Effetto |
+|---------|---------|
+| `/vedi UID GG/MM/AAAA` | Mostra le timbrature del giorno, numerate, e il totale |
+| `/aggiungi UID GG/MM/AAAA HH:MM` | Aggiunge una timbratura dimenticata, in ordine di orario |
+| `/modifica UID GG/MM/AAAA N HH:MM` | Cambia la timbratura numero N (da 1 a 4) |
+| `/rimuovi UID GG/MM/AAAA N` | Cancella la timbratura N; le successive salgono di un posto |
+
+Esempio: `/modifica 04D5E6F7 01/12/2026 4 17:30` cambia l'uscita del primo
+dicembre in 17:30.
+
+Gli orari devono restare in ordine crescente e al massimo 4: altrimenti il bot
+spiega il motivo e non modifica nulla. Dopo ogni modifica totali, riga TOTALI
+MENSILI e foglio Riepilogo vengono ricalcolati, e il log registra chi ha
+cambiato cosa (righe `Telegram ADMIN ...`).
+
+**Prova:** nella cartella `PROVA`, usa `/vedi` su un giorno con timbrature,
+poi `/modifica` su una di esse, e controlla che il file Excel e il totale
+cambino. Chi ha il telefono dell'amministratore può riscrivere le presenze: se
+lo perde, scollegalo subito con `telegram-admin.js rimuovi <UID>`.
+
 ---
 
 ## 9. Messa in produzione

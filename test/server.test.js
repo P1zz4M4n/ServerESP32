@@ -16,7 +16,7 @@ const os = require('node:os');
 const path = require('node:path');
 const ExcelJS = require('exceljs');
 const Database = require('better-sqlite3');
-const { interpretaMessaggio, estraiCodice } = require('../telegram-bot');
+const { interpretaMessaggio, estraiCodice, interpretaComandoAdmin, applicaCorrezione } = require('../telegram-bot');
 
 const RADICE = path.join(__dirname, '..');
 const PRELOAD = path.join(__dirname, 'preload.js');
@@ -147,10 +147,10 @@ async function ambiente() {
     return a;
 }
 
-async function conBot() {
+async function conBot(extra = {}) {
     const t = await telegram();
     const a = await ambiente();
-    const env = { TELEGRAM_BOT_TOKEN: TOKEN, TELEGRAM_API_URL: t.url };
+    const env = { TELEGRAM_BOT_TOKEN: TOKEN, TELEGRAM_API_URL: t.url, ...extra };
     await a.avvia(env);
     a.riavvia = () => a.avvia(env);
     a.collega = async (id, uid) => {
@@ -451,4 +451,66 @@ test('timbrature simultanee da NFC e Telegram', async () => {
     await finoA(() => t.inviati.length > n, 'risposta');
     assert.equal((await a.foglio('Presenze')).length, 18);
     await a.totali();
+});
+
+test('comandi admin: lettura e correzioni', () => {
+    assert.equal(interpretaComandoAdmin('entrata'), null);
+    assert.equal(interpretaComandoAdmin('/stato'), null);
+    assert.equal(interpretaComandoAdmin('/constructor a 01/09/2026'), null);
+    assert.deepEqual(interpretaComandoAdmin('/modifica@mio_bot aa 1/9/2026 2 8.05'), {
+        comando: 'modifica', uid: 'AA', n: 2, ora: '08:05:00',
+        giorno: { anno: '2026', mese: 9, dataKey: '2026-09-01', data: '01/09/2026' }
+    });
+    for (const sbagliato of ['/vedi AA', '/vedi AA 31/02/2026', '/vedi AA 1/9/26', '/rimuovi AA 01/09/2026 5',
+        '/aggiungi AA 01/09/2026 24:00', '/aggiungi AA 01/09/2026 8:60', '/vedi AA 01/09/0099']) {
+        assert.ok(interpretaComandoAdmin(sbagliato).errore, sbagliato);
+    }
+    const g = ['08:00:00', '12:00:00', '13:00:00'];
+    assert.deepEqual(applicaCorrezione({ comando: 'aggiungi', ora: '17:00:00' }, g), [...g, '17:00:00']);
+    assert.deepEqual(applicaCorrezione({ comando: 'aggiungi', ora: '07:00:00' }, g), ['07:00:00', ...g]);
+    assert.deepEqual(applicaCorrezione({ comando: 'rimuovi', n: 2 }, g), ['08:00:00', '13:00:00']);
+    assert.deepEqual(applicaCorrezione({ comando: 'modifica', n: 3, ora: '13:30:00' }, g), ['08:00:00', '12:00:00', '13:30:00']);
+    assert.match(applicaCorrezione({ comando: 'modifica', n: 1, ora: '12:30:00' }, g), /ordine crescente/);
+    assert.match(applicaCorrezione({ comando: 'aggiungi', ora: '12:00:00' }, g), /diversi/);
+    assert.match(applicaCorrezione({ comando: 'rimuovi', n: 4 }, g), /non esiste/);
+    assert.match(applicaCorrezione({ comando: 'aggiungi', ora: '18:00:00' }, [...g, '17:00:00']), /già 4/);
+});
+
+test('comandi admin via Telegram', async () => {
+    const { t, a } = await conBot({ TELEGRAM_ADMIN_UID: ' bb ,XX' });
+    await a.collega(1, 'AA');
+    await a.collega(2, 'BB');
+    const ora = il('05', '09:00:00');
+    const admin = testo => t.scrivi(2, testo, ora);
+    // Not an admin: the command is just an unknown message.
+    assert.match(await t.scrivi(1, '/aggiungi AA 01/09/2026 08:00', ora), /non riconosciuto/);
+    assert.ok(!fs.existsSync(a.file));
+    assert.match(await admin('aiuto'), /\/modifica UID/);
+    assert.match(await admin('/vedi AA 01/09/2026'), /Nessuna timbratura/);
+    assert.ok(!fs.existsSync(a.file), 'vedi non crea il file');
+    assert.match(await admin('/vedi ZZ 01/09/2026'), /Nessun dipendente/);
+    assert.match(await admin('/modifica AA 01/09/2026 1 08:00'), /Nessuna modifica: La timbratura 1 non esiste/);
+    // Forgotten day, written in the past, above the totals.
+    await a.nfc('AA', '2026-09-03T08:00:00');
+    assert.match(await admin('/aggiungi AA 01/09/2026 17:00'), /✅ Modificato[^]*1\. Entrata: 17:00:00/);
+    assert.match(await admin('/aggiungi aa 1/9/2026 8:00'), /1\. Entrata: 08:00:00\n2\. Pausa\/Uscita: 17:00:00\nOre del giorno: 09:00:00/);
+    assert.deepEqual((await a.riga('AA', '01/09/2026')).slice(3), ['08:00:00', '17:00:00', '', '', '09:00:00', '01:00:00']);
+    assert.deepEqual(await a.totali(), ['09:00:00', '00:00:00']);
+    assert.equal((await a.foglio('Riepilogo'))[1][2], '09:00:00');
+    assert.match(await admin('/modifica AA 01/09/2026 2 16:00'), /Ore del giorno: 08:00:00/);
+    assert.match(await admin('/modifica AA 01/09/2026 2 07:00'), /ordine crescente/);
+    assert.match(await admin('/rimuovi AA 01/09/2026 1'), /1\. Entrata: 16:00:00/);
+    assert.deepEqual(await a.totali(), ['00:00:00', '00:00:00']);
+    assert.match(a.log, /Telegram ADMIN Bruno \(BB\): "\/rimuovi AA 01\/09\/2026 1" -> Anna 01\/09\/2026 \[16:00:00\]/);
+    // A row with a manual gap is compacted.
+    await a.foglio('Presenze', f => f.eachRow(r => {
+        if (r.getCell(3).value === '03/09/2026') r.getCell(6).value = '13:00:00';
+    }));
+    assert.match(await admin('/aggiungi AA 03/09/2026 12:00'), /2\. Pausa\/Uscita: 12:00:00\n3\. Rientro: 13:00:00/);
+    assert.deepEqual((await a.riga('AA', '03/09/2026')).slice(3, 7), ['08:00:00', '12:00:00', '13:00:00', '']);
+    // Another month: its own file.
+    assert.match(await admin('/aggiungi AA 30/10/2026 08:00'), /✅/);
+    assert.ok(fs.existsSync(path.join(a.nas, '2026', 'Presenze_Ottobre_2026.xlsx')));
+    // The admin still clocks in normally.
+    assert.match(await admin('entrata'), /^✅ Registrato: Entrata/);
 });

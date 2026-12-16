@@ -13,6 +13,8 @@ services:
       NAS_BASE_PATH: "${NAS_BASE_PATH:-/NAS/Cartella dipendenti/tabella presenze/Lettura NFC}"
       # Optional: empty = Telegram bot off. Requires a writable database.
       TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
+      # Optional: card UIDs (comma-separated) with the Telegram admin commands.
+      TELEGRAM_ADMIN_UID: "${TELEGRAM_ADMIN_UID:-}"
 
     volumes:
       # Database host montato in sola lettura.

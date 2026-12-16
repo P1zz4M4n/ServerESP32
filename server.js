@@ -107,6 +107,13 @@ const API_KEY = process.env.API_KEY || null;
 // Optional Telegram bot. Without a token it stays off.
 const TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
 const TELEGRAM_API_URL = process.env.TELEGRAM_API_URL || 'https://api.telegram.org';
+// Card UIDs (comma-separated) whose Telegram account can correct clock-ins.
+const TELEGRAM_ADMIN_UID = new Set(
+    (process.env.TELEGRAM_ADMIN_UID || '')
+        .split(',')
+        .map(uid => uid.trim().toUpperCase())
+        .filter(Boolean)
+);
 
 const MESI = [
     'Gennaio', 'Febbraio', 'Marzo', 'Aprile', 'Maggio', 'Giugno',
@@ -806,19 +813,11 @@ function gestisciPresenze(uid, nomeDipendente, adesso, azione = null) {
                 return nonRegistrata('sequenza_errata');
             }
 
-            // NEW DAY: the row goes above the totals, which shift down by one.
-            const valori = [
-                nomeDipendente, uid, adesso.data, adesso.ora, '', '', ''
-            ];
-
-            if (rigaTotali) {
-                row = worksheet.insertRow(rigaTotali, valori);
-                rigaTotali++;
-            } else {
-                row = worksheet.addRow(valori);
-            }
-
-            console.log(`New row created: ${row.number}`);
+            [row, rigaTotali] = nuovaRiga(
+                worksheet,
+                rigaTotali,
+                [nomeDipendente, uid, adesso.data, adesso.ora, '', '', '']
+            );
         } else {
             // EXISTING DAY
             const ultimaTimbraturaSec = Math.max(
@@ -876,24 +875,80 @@ function gestisciPresenze(uid, nomeDipendente, adesso, azione = null) {
             );
         }
 
-        row.alignment = ALLINEAMENTO_CENTRATO;
-
-        const minimoSec = minimoMensileSec(Number(adesso.anno), adesso.mese);
-
-        aggiornaRiepilogo(
-            workbook,
-            aggiornaTotali(worksheet, rigaTotali, minimoSec),
-            minimoSec
-        );
-
-        console.log(
-            `Total: ${row.getCell(COL.TOTALE).value} - ` +
-            `Overtime: ${row.getCell(COL.STRAORDINARI).value}`
-        );
-
-        await salvaWorkbook(workbook, file);
+        await salvaGiornata(workbook, worksheet, rigaTotali, row, adesso, file);
 
         return { stato: 'success', ...leggiRiga(row) };
+    });
+}
+
+// NEW DAY: the row goes above the totals, which shift down by one.
+function nuovaRiga(worksheet, rigaTotali, valori) {
+    const row = rigaTotali
+        ? worksheet.insertRow(rigaTotali, valori)
+        : worksheet.addRow(valori);
+
+    console.log(`New row created: ${row.number}`);
+
+    return [row, rigaTotali ? rigaTotali + 1 : 0];
+}
+
+// Recalculates totals and Riepilogo, then saves.
+async function salvaGiornata(workbook, worksheet, rigaTotali, row, adesso, file) {
+    row.alignment = ALLINEAMENTO_CENTRATO;
+
+    const minimoSec = minimoMensileSec(Number(adesso.anno), adesso.mese);
+
+    aggiornaRiepilogo(
+        workbook,
+        aggiornaTotali(worksheet, rigaTotali, minimoSec),
+        minimoSec
+    );
+
+    console.log(
+        `Total: ${row.getCell(COL.TOTALE).value} - ` +
+        `Overtime: ${row.getCell(COL.STRAORDINARI).value}`
+    );
+
+    await salvaWorkbook(workbook, file);
+}
+
+// ADMIN CORRECTIONS (Telegram)
+//
+// "correggi" receives the day's clock-ins (HH:MM:SS, in order) and returns
+// the new list, or a text explaining why nothing can be changed.
+function correggiGiornata(uid, nomeDipendente, giorno, correggi) {
+    return conLockExcel(async () => {
+        await fs.access(NAS_BASE_PATH);
+
+        const file = percorsoFileMese(giorno);
+        await fs.ensureDir(path.dirname(file));
+
+        const workbook = new ExcelJS.Workbook();
+        const worksheet = await apriWorksheet(workbook, file);
+
+        let rigaTotali = individuaRigaTotali(worksheet);
+        let row = trovaRigaGiorno(worksheet, uid, giorno.dataKey);
+        const giornata = leggiRiga(row);
+        const nuove = correggi(giornata.timbrature);
+
+        if (typeof nuove === 'string') {
+            return { errore: nuove, ...giornata };
+        }
+
+        if (!row) {
+            [row, rigaTotali] = nuovaRiga(
+                worksheet, rigaTotali, [nomeDipendente, uid, giorno.data]
+            );
+        }
+
+        // Rewritten in full: a gap left by a manual edit is closed too.
+        COLONNE_TIMBRATURE.forEach((colonna, i) => {
+            row.getCell(colonna).value = nuove[i] || null;
+        });
+
+        await salvaGiornata(workbook, worksheet, rigaTotali, row, giorno, file);
+
+        return leggiRiga(row);
     });
 }
 
@@ -1047,7 +1102,9 @@ const bot = TELEGRAM_BOT_TOKEN
         archivio: creaArchivio(db),
         getDataOra: getDataOraItalia,
         registraTimbratura: gestisciPresenze,
-        leggiGiornata
+        leggiGiornata,
+        correggiGiornata,
+        amministratori: TELEGRAM_ADMIN_UID
     })
     : null;
 
@@ -1132,7 +1189,9 @@ async function avviaServer() {
 
             if (bot) {
                 bot.avvia();
-                console.log('✓ Telegram bot enabled');
+                console.log(
+                    `✓ Telegram bot enabled (admin: ${[...TELEGRAM_ADMIN_UID].join(', ') || 'nessuno'})`
+                );
             }
         });
     } catch (error) {
